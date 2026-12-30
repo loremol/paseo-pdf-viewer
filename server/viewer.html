@@ -1,0 +1,300 @@
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { background: var(--background, #888); }
+  /* --zoom scales the gaps too, so the whole page strip grows linearly around a pinch. */
+  #scroll { height: 100%; overflow: auto; touch-action: pan-x pan-y; overscroll-behavior: contain; }
+  #pages { width: calc(100% * var(--zoom, 1)); }
+  .page { padding: calc(4px * var(--zoom, 1)) 0; }
+  .sheet { background: white; overflow: hidden; }
+  .sheet canvas { display: block; width: 100%; height: 100%; }
+  #position {
+    position: fixed; right: 12px; bottom: 12px; padding: 4px 10px; border-radius: 12px;
+    background: var(--background, #888); color: var(--foreground, #000);
+    font: 13px sans-serif; opacity: 0; transition: opacity 0.3s; pointer-events: none;
+  }
+  #position.visible { opacity: 0.9; }
+</style>
+<div id="scroll"><div id="pages"></div></div>
+<div id="position"></div>
+<!-- With the worker module on the page, pdf.js runs it here instead of starting a Worker, which the
+     frame's opaque origin would refuse. -->
+<script type="module">/*__PDFJS_WORKER__*/</script>
+<script type="module">/*__PDFJS__*/</script>
+<script type="module">
+  const pdfjs = globalThis.pdfjsLib;
+  const MAX_ZOOM = 6;
+  const DOUBLE_TAP_ZOOM = 2.5;
+  // Larger canvases fail to allocate on phones.
+  const MAX_CANVAS_PIXELS = 12e6;
+
+  const scroller = document.getElementById("scroll");
+  const strip = document.getElementById("pages");
+  const position = document.getElementById("position");
+  const post = (message) => window.parent.postMessage(message, "*");
+
+  function fromBase64(text) {
+    const binary = atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+  }
+
+  // ---- Fonts and character maps, fetched from the host on demand
+
+  const assetRequests = new Map();
+  let lastRequest = 0;
+  function fetchAsset(kind, name) {
+    return new Promise((resolve, reject) => {
+      lastRequest += 1;
+      assetRequests.set(lastRequest, { resolve, reject, name });
+      post({ type: "asset", request: lastRequest, kind, name });
+    });
+  }
+  function receiveAsset({ request, data }) {
+    const waiting = assetRequests.get(request);
+    if (!waiting) return;
+    assetRequests.delete(request);
+    if (data === null) waiting.reject(new Error(`Unable to load ${waiting.name}`));
+    else waiting.resolve(fromBase64(data));
+  }
+  class CMapReaderFactory {
+    async fetch({ name }) {
+      return { cMapData: await fetchAsset("cmap", `${name}.bcmap`), isCompressed: true };
+    }
+  }
+  class StandardFontDataFactory {
+    fetch({ filename }) {
+      return fetchAsset("font", filename);
+    }
+  }
+
+  // ---- Receiving the file
+
+  let incoming = null;
+  function startLoad({ id, size }) {
+    incoming = { id, bytes: new Uint8Array(size), received: 0 };
+    if (size === 0) fail(new Error("This file is empty."));
+    else post({ type: "pull", id, offset: 0 });
+  }
+  function receiveChunk({ id, offset, data }) {
+    if (incoming?.id !== id || offset !== incoming.received) return;
+    const chunk = fromBase64(data);
+    incoming.bytes.set(chunk, offset);
+    incoming.received += chunk.length;
+    if (incoming.received < incoming.bytes.length) {
+      post({ type: "pull", id, offset: incoming.received });
+    } else {
+      open(id, incoming.bytes).catch((error) => {
+        if (incoming.id === id) fail(error);
+      });
+    }
+  }
+  function fail(error) {
+    // A PDF that is being rebuilt is often half written. Keep the last good version on screen.
+    if (shown) return;
+    const message =
+      error?.name === "PasswordException"
+        ? "This PDF is password-protected."
+        : error?.message || "This PDF could not be opened.";
+    post({ type: "failed", message });
+  }
+
+  // ---- Showing the document
+
+  let shown = null;
+  async function open(id, data) {
+    const pdf = await pdfjs.getDocument({
+      data,
+      CMapReaderFactory,
+      StandardFontDataFactory,
+      useWorkerFetch: false,
+      isEvalSupported: false,
+    }).promise;
+    const first = await pdf.getPage(1);
+    if (incoming.id !== id) return void pdf.destroy();
+
+    const { width, height } = first.getViewport({ scale: 1 });
+    const pages = Array.from({ length: pdf.numPages }, (_, index) => {
+      const element = document.createElement("div");
+      element.className = "page";
+      const sheet = document.createElement("div");
+      sheet.className = "sheet";
+      // Corrected when the page is drawn. Most documents have one page size.
+      sheet.style.aspectRatio = `${width} / ${height}`;
+      element.append(sheet);
+      return { number: index + 1, element, sheet, near: false, drawnWidth: 0, task: null };
+    });
+
+    const previous = shown;
+    const { scrollLeft, scrollTop } = scroller;
+    shown = { pdf, pages };
+    observer.disconnect();
+    strip.replaceChildren(...pages.map((page) => page.element));
+    scroller.scrollTo(scrollLeft, scrollTop);
+    for (const page of pages) observer.observe(page.element);
+    if (previous) {
+      for (const page of previous.pages) page.task?.cancel();
+      void previous.pdf.destroy();
+    }
+    showPosition();
+    post({ type: "shown" });
+  }
+
+  // Draw pages up to one screen away, and free the others.
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const page = shown?.pages.find((candidate) => candidate.element === entry.target);
+        if (!page) continue;
+        page.near = entry.isIntersecting;
+        if (page.near) void draw(page);
+        else release(page);
+      }
+    },
+    { root: scroller, rootMargin: "100% 50%" },
+  );
+
+  function release(page) {
+    page.task?.cancel();
+    page.task = null;
+    page.drawnWidth = 0;
+    page.sheet.replaceChildren();
+  }
+
+  async function draw(page) {
+    const owner = shown;
+    const cssWidth = page.sheet.clientWidth;
+    if (!cssWidth || page.drawnWidth === cssWidth) return;
+    page.task?.cancel();
+    page.task = null;
+    page.drawnWidth = cssWidth;
+    const current = () => shown === owner && page.near && page.drawnWidth === cssWidth;
+    try {
+      const source = await owner.pdf.getPage(page.number);
+      if (!current()) return;
+      const base = source.getViewport({ scale: 1 });
+      page.sheet.style.aspectRatio = `${base.width} / ${base.height}`;
+      const scale = Math.min(
+        (cssWidth * window.devicePixelRatio) / base.width,
+        Math.sqrt(MAX_CANVAS_PIXELS / (base.width * base.height)),
+      );
+      const viewport = source.getViewport({ scale });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+      const task = source.render({ canvasContext: canvas.getContext("2d"), viewport });
+      page.task = task;
+      await task.promise;
+      if (current()) page.sheet.replaceChildren(canvas);
+    } catch (error) {
+      if (error?.name === "RenderingCancelledException" || !current()) return;
+      page.sheet.textContent = `Page ${page.number} could not be drawn.`;
+    }
+  }
+
+  let redrawTimer = 0;
+  function redrawSoon() {
+    clearTimeout(redrawTimer);
+    redrawTimer = setTimeout(() => {
+      for (const page of shown?.pages ?? []) if (page.near) void draw(page);
+    }, 150);
+  }
+
+  // ---- Zoom
+
+  let zoom = 1;
+  /** Zooms so that the content at strip point `anchor` (measured at zoom 1) sits at screen x, y. */
+  function zoomTo(next, anchor, x, y) {
+    zoom = Math.min(MAX_ZOOM, Math.max(1, next));
+    strip.style.setProperty("--zoom", zoom);
+    scroller.scrollTo(anchor.x * zoom - x, anchor.y * zoom - y);
+    redrawSoon();
+  }
+  const anchorAt = (x, y) => ({
+    x: (scroller.scrollLeft + x) / zoom,
+    y: (scroller.scrollTop + y) / zoom,
+  });
+  function fingers([a, b]) {
+    return {
+      x: (a.clientX + b.clientX) / 2,
+      y: (a.clientY + b.clientY) / 2,
+      distance: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+    };
+  }
+
+  let pinch = null;
+  let tap = null;
+  let lastTap = null;
+  scroller.addEventListener(
+    "touchstart",
+    (event) => {
+      if (event.touches.length === 2) {
+        event.preventDefault();
+        const start = fingers(event.touches);
+        pinch = { zoom, distance: start.distance, anchor: anchorAt(start.x, start.y) };
+        tap = null;
+      } else if (event.touches.length === 1) {
+        const { clientX: x, clientY: y } = event.touches[0];
+        tap = { x, y, time: event.timeStamp };
+      }
+    },
+    { passive: false },
+  );
+  scroller.addEventListener(
+    "touchmove",
+    (event) => {
+      if (pinch && event.touches.length === 2) {
+        event.preventDefault();
+        const now = fingers(event.touches);
+        zoomTo((pinch.zoom * now.distance) / pinch.distance, pinch.anchor, now.x, now.y);
+      }
+      const { clientX, clientY } = event.touches[0];
+      if (tap && Math.hypot(clientX - tap.x, clientY - tap.y) > 10) tap = null;
+    },
+    { passive: false },
+  );
+  scroller.addEventListener("touchend", (event) => {
+    if (event.touches.length < 2) pinch = null;
+    if (event.touches.length > 0 || !tap || event.timeStamp - tap.time > 250) return;
+    const second =
+      lastTap &&
+      tap.time - lastTap.time < 350 &&
+      Math.hypot(tap.x - lastTap.x, tap.y - lastTap.y) < 40;
+    if (second) zoomTo(zoom > 1.05 ? 1 : DOUBLE_TAP_ZOOM, anchorAt(tap.x, tap.y), tap.x, tap.y);
+    lastTap = second ? null : tap;
+    tap = null;
+  });
+  scroller.addEventListener("touchcancel", () => {
+    pinch = null;
+    tap = null;
+  });
+  window.addEventListener("resize", redrawSoon);
+
+  // ---- Page number
+
+  let positionTimer = 0;
+  function showPosition() {
+    if (!shown) return;
+    const middle = scroller.clientHeight / 2;
+    const page =
+      shown.pages.find(({ element }) => element.getBoundingClientRect().bottom > middle) ??
+      shown.pages[shown.pages.length - 1];
+    position.textContent = `${page.number} / ${shown.pages.length}`;
+    position.classList.add("visible");
+    clearTimeout(positionTimer);
+    positionTimer = setTimeout(() => position.classList.remove("visible"), 1200);
+  }
+  scroller.addEventListener("scroll", showPosition, { passive: true });
+
+  window.addEventListener("message", ({ data, source }) => {
+    if (source !== window.parent) return;
+    if (data.type === "load") startLoad(data);
+    else if (data.type === "chunk") receiveChunk(data);
+    else if (data.type === "asset") receiveAsset(data);
+    else if (data.type === "theme") {
+      document.body.style.setProperty("--background", data.background);
+      document.body.style.setProperty("--foreground", data.foreground);
+    }
+  });
+  post({ type: "ready" });
+</script>

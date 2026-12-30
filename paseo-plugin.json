@@ -1,0 +1,13 @@
+{
+  "id": "paseo-pdf-viewer",
+  "name": "PDF viewer",
+  "description": "Open PDF files inside Paseo, including on Android",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.23.0"
+  },
+  "build": [
+    ["npm", "ci", "--omit=dev", "--omit=optional", "--ignore-scripts"],
+    ["node", "scripts/embed-assets.mjs"]
+  ]
+}
