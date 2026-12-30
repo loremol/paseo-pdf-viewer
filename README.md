@@ -27,3 +27,7 @@ paseo plugin install "$PWD"
 ```
 
 `npm run typecheck` also writes `server/assets.generated.ts`, which holds the viewer page, pdf.js and its fonts. Run `npm run assets` after you change `server/viewer.html`, then `paseo plugin reload paseo-pdf-viewer`.
+
+## License
+
+[MIT](LICENSE). pdf.js and the fonts it ships are installed from npm under their own licenses.

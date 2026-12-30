@@ -36,5 +36,6 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/loremol/paseo-pdf-viewer.git"
-  }
+  },
+  "license": "MIT"
 }
